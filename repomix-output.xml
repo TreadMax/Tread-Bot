@@ -1,0 +1,376 @@
+This file is a merged representation of the entire codebase, combined into a single document by Repomix.
+
+<file_summary>
+This section contains a summary of this file.
+
+<purpose>
+This file contains a packed representation of the entire repository's contents.
+It is designed to be easily consumable by AI systems for analysis, code review,
+or other automated processes.
+</purpose>
+
+<file_format>
+The content is organized as follows:
+1. This summary section
+2. Repository information
+3. Directory structure
+4. Repository files (if enabled)
+5. Multiple file entries, each consisting of:
+  - File path as an attribute
+  - Full contents of the file
+</file_format>
+
+<usage_guidelines>
+- This file should be treated as read-only. Any changes should be made to the
+  original repository files, not this packed version.
+- When processing this file, use the file path to distinguish
+  between different files in the repository.
+- Be aware that this file may contain sensitive information. Handle it with
+  the same level of security as you would the original repository.
+</usage_guidelines>
+
+<notes>
+- Some files may have been excluded based on .gitignore rules and Repomix's configuration
+- Binary files are not included in this packed representation. Please refer to the Repository Structure section for a complete list of file paths, including binary files
+- Files matching patterns in .gitignore are excluded
+- Files matching default ignore patterns are excluded
+- Files are sorted by Git change count (files with more changes are at the bottom)
+</notes>
+
+</file_summary>
+
+<directory_structure>
+commands/
+  pick.js
+  ping.js
+  sticker.js
+.gitignore
+handler.js
+index.js
+package.json
+triggers.js
+</directory_structure>
+
+<files>
+This section contains the contents of the repository's files.
+
+<file path="commands/pick.js">
+// commands/pick.js
+
+module.exports = {
+    name: 'pick',
+    aliases: ['اختار', 'اختر'],
+    description: 'Pick a random option from a given list',
+
+    async execute(client, message, argsText) {
+        let options = argsText.includes(',') || argsText.includes('،')
+            ? argsText.split(/[,،]/).map(item => item.trim()).filter(Boolean)
+            : argsText.split(/\s+/).map(item => item.trim()).filter(Boolean);
+
+        if (options.length < 2) {
+            await message.reply('Give me at least two options! Example: !pick tea, coffee, juice');
+            return;
+        }
+
+        const randomIndex = Math.floor(Math.random() * options.length);
+        const chosen = options[randomIndex];
+
+        await message.reply(`I pick: *${chosen}*`);
+    }
+};
+</file>
+
+<file path="commands/ping.js">
+module.exports = {
+    name: 'ping',
+    aliases: ['بنق', 'بنغ'],
+    description: 'Ping the bot to check if it is online.',
+
+    async execute(client, message) {
+        const startTime = Date.now();
+        const sentMessage = await message.reply('🏓 Pong!');
+        const endTime = Date.now();
+        const latency = endTime - startTime;
+        const uptimeSeconds = Math.floor(process.uptime());
+        await sentMessage.edit(
+            `🏓 Pong!\n` + 
+            `Response Time: ${latency} ms\n` +
+            `Uptime: ${uptimeSeconds} seconds`
+        );
+    }
+};
+</file>
+
+<file path="commands/sticker.js">
+module.exports = {
+    name: 'sticker',
+    aliases: ['ملصق', 'ستيكر'],
+    async execute(client, message) {
+        const targetMessage = message.hasQuotedMsg ? await message.getQuotedMessage() : message;
+
+        if (targetMessage.hasMedia) {
+            await message.reply('⏳running...');
+            const media = await targetMessage.downloadMedia();
+            
+            await client.sendMessage(message.from, media, {
+                sendMediaAsSticker: true,
+                stickerAuthor: 'Tread Bot', // اسم المصمم
+                stickerName: 'Custom Pack'  // اسم الحزمة
+            });
+        } else {
+            await message.reply('❌ أرسل صورة أو فيديو قصير مع كلمة *!ملصق*، أو اعمل رد (Reply) على صورة موجودة.');
+        }
+    }
+};
+</file>
+
+<file path=".gitignore">
+node_modules/
+.env
+bot-session/
+.wwebjs_cache/
+</file>
+
+<file path="handler.js">
+const fs = require('fs');
+const path = require('path');
+
+const PREFIX = '!'; // Command prefix
+const commands = new Map();
+
+// Load command files dynamically
+function loadCommands() {
+    const dir = path.join(__dirname, 'commands');
+    const files = fs.readdirSync(dir).filter(file => file.endsWith('.js'));
+
+    for (const file of files) {
+        const command = require(path.join(dir, file));
+
+        if (!command.name || typeof command.execute !== 'function') {
+            console.warn(`Command file ${file} is missing a 'name' property or 'execute' function.`);
+            continue;
+        }
+
+        const names = [command.name, ...(command.aliases || [])];
+        for (const name of names) {
+            commands.set(name.toLowerCase(), command);
+        }
+
+        console.log(`Loaded command: ${PREFIX}${command.name}`);
+    }
+}
+
+// Split "!pick tea, coffee" into { command: 'pick', argsText: 'tea, coffee' }
+function parseCommand(text) {
+    if (!text.startsWith(PREFIX)) return null;
+
+    const body = text.slice(PREFIX.length).trim();
+    if (!body) return null;
+
+    const rawName = body.split(/\s+/)[0];
+    const argsText = body.slice(rawName.length).trim();
+
+    return { command: rawName.toLowerCase(), argsText };
+}
+
+// Handle incoming commands. Returns true if the message was a command.
+async function handleCommand(client, message, text) {
+    const parsed = parseCommand(text);
+    if (!parsed) return false;
+
+    const command = commands.get(parsed.command);
+    if (!command) return false;
+
+    try {
+        await command.execute(client, message, parsed.argsText);
+    } catch (err) {
+        console.error(`Error executing command ${command.name}:`, err);
+        await message.reply('❌ An error occurred while executing the command.');
+    }
+    return true;
+}
+
+module.exports = { loadCommands, handleCommand };
+</file>
+
+<file path="index.js">
+require('dotenv').config();
+const { getTrigger } = require('./triggers');
+
+if (!process.env.GEMINI_API_KEY) {
+    console.error('❌ GEMINI_API_KEY_Missing. Make sure the .env file exists and contains the key.');
+    process.exit(1);
+}
+
+const { Client, LocalAuth } = require('whatsapp-web.js');
+const qrcode = require('qrcode-terminal');
+const { GoogleGenAI } = require('@google/genai');
+const { loadCommands, handleCommand } = require('./handler');
+
+const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
+
+loadCommands();
+
+const client = new Client({
+    authStrategy: new LocalAuth({
+        clientId: 'tread-bot-session',
+        dataPath: './bot-session'
+    }),
+    authTimeoutMs: 60000,
+    qrMaxRetries: 5,
+    puppeteer: {
+        headless: false,
+        args: [
+            '--no-sandbox',
+            '--disable-setuid-sandbox',
+            '--disable-dev-shm-usage'
+        ]
+    }
+});
+
+client.on('message', async (message) => {
+    const text = (message.body || '').trim();
+
+    // 1. Commands (!ping, !pick, !sticker ...)
+    const wasCommand = await handleCommand(client, message, text);
+    if (wasCommand) return;
+
+    // 2. Smart reply: decide whether (and why) we should answer
+    const trigger = await getTrigger(client, message, text);
+    if (!trigger || !trigger.prompt) return;
+
+    console.log(`[smart reply] reason=${trigger.reason} prompt="${trigger.prompt}"`);
+
+    try {
+        const chat = await message.getChat();
+        await chat.sendStateTyping();
+
+        const response = await ai.models.generateContent({
+            model: 'gemini-3.5-flash-lite',
+            contents: trigger.prompt,
+            config: {
+                systemInstruction: 'You are a friendly, witty, and helpful WhatsApp bot. Keep replies clear, natural, and conversational in English.'
+            }
+        });
+
+        await message.reply(response.text);
+    } catch (error) {
+        console.error('AI Error:', error);
+        await message.reply('Something went wrong on my end. Please try again in a moment.');
+    }
+});
+
+client.initialize();
+</file>
+
+<file path="package.json">
+{
+  "name": "bot",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@google/genai": "^3.6.1",
+    "dotenv": "^18.0.10",
+    "qrcode-terminal": "^0.12.0",
+    "whatsapp-web.js": "^1.34.8"
+  }
+}
+</file>
+
+<file path="triggers.js">
+// triggers.js — decides WHEN the bot should answer with AI, and what to send to the AI
+
+const DEBUG = true; // set to false when everything works
+
+function log(...args) {
+    if (DEBUG) console.log('[triggers]', ...args);
+}
+
+// "249912345678@c.us" -> "249912345678"
+function userPart(id) {
+    const serialized = typeof id === 'string' ? id : (id && id._serialized) || '';
+    return serialized.split('@')[0];
+}
+
+// Remove "!ask" and @mentions from the text
+function clean(text) {
+    return text.replace(/^!ask\s*/i, '').replace(/@\d+/g, '').trim();
+}
+
+// Was the bot tagged in this message?
+async function isBotMentioned(client, message) {
+    const mentionedIds = message.mentionedIds || [];
+    if (mentionedIds.length === 0) return false;
+
+    const myUser = client.info && client.info.wid ? client.info.wid.user : null;
+    if (!myUser) return false;
+
+    log('mentionedIds =', mentionedIds, '| bot user =', myUser);
+
+    // Check 1: compare the number part of each mentioned id with the bot's number
+    if (mentionedIds.map(userPart).includes(myUser)) return true;
+
+    // Check 2: ask WhatsApp for the mentioned contacts and see if one of them is me
+    try {
+        const contacts = await message.getMentions();
+        return contacts.some(contact => contact.isMe);
+    } catch (err) {
+        log('getMentions failed:', err.message);
+        return false;
+    }
+}
+
+// Is this message a reply to one of the bot's own messages?
+async function isReplyToBot(message) {
+    if (!message.hasQuotedMsg) return false;
+
+    try {
+        const quoted = await message.getQuotedMessage();
+        return Boolean(quoted && quoted.fromMe);
+    } catch (err) {
+        log('getQuotedMessage failed:', err.message);
+        return false;
+    }
+}
+
+// Returns null (stay silent) or { reason, prompt }
+async function getTrigger(client, message, text) {
+    // Ignore WhatsApp Status updates and empty messages
+    if (message.from === 'status@broadcast') return null;
+    if (!text) return null;
+
+    const isGroup = message.from.endsWith('@g.us');
+
+    // 1. Explicit !ask works everywhere
+    if (/^!ask(\s|$)/i.test(text)) {
+        return { reason: 'ask', prompt: clean(text) };
+    }
+
+    // 2. Private chat: always answer
+    if (!isGroup) {
+        return { reason: 'dm', prompt: clean(text) };
+    }
+
+    // 3. Group: answer only if the bot is tagged or replied to
+    if (await isBotMentioned(client, message)) {
+        return { reason: 'mention', prompt: clean(text) };
+    }
+    if (await isReplyToBot(message)) {
+        return { reason: 'reply', prompt: clean(text) };
+    }
+
+    return null;
+}
+
+module.exports = { getTrigger };
+</file>
+
+</files>
