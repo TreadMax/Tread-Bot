@@ -15,6 +15,8 @@ const { loadBaileys, getMakeWASocket } = require('./baileys');
 const { adaptMessage, numberPart, getStoredMessage, toSeconds } = require('./adapter');
 const { getTrigger } = require('./triggers');
 const { loadCommands, handleCommand } = require('./handler');
+const { handleQualitySelection, openQualityMenu } = require('./commands/download');
+const { findUrl, getAllowedUrl } = require('./downloader');
 const { getHistory, appendMessage } = require('./memory');
 const { getQuotedContext, formatPromptWithQuote } = require('./quoteContext');
 const { getVisualInput } = require('./mediaContext');
@@ -61,7 +63,35 @@ async function handleMessage(sock, rawMsg) {
     const message = adaptMessage(sock, rawMsg);
     const text = message.body;
 
-    // 1. Commands (!ping, !pick, !sticker, !reset ...)
+    // 0. Check if user is choosing a quality/audio from pending menu
+    const handledSelection = await handleQualitySelection(message, text);
+    if (handledSelection) return;
+
+    // 0.5. If message contains a link directly (in DM or mentioning/replying to bot), show qualities without text chatter
+    const directRawLink = findUrl(text);
+    const botNumPart = numberPart(sock.user?.id);
+    const botLidPart = numberPart(sock.user?.lid);
+    const isMentioningBot = (message.mentionedJids || []).some(j => {
+        const n = numberPart(j);
+        return n && ((botNumPart && n === botNumPart) || (botLidPart && n === botLidPart));
+    });
+    const isDirectLinkContext =
+        directRawLink &&
+        !text.startsWith('!') &&
+        (!message.isGroup || isMentioningBot || Boolean(message.quoted && message.quoted.fromMe));
+
+    if (isDirectLinkContext) {
+        const allowed = getAllowedUrl(directRawLink);
+        if (!allowed) {
+            await message.react('❌');
+            await message.reply('Link is not supported.');
+            return;
+        }
+        await openQualityMenu(message, allowed);
+        return;
+    }
+
+    // 1. Commands (!ping, !pick, !sticker, !reset, !dl ...)
     const wasCommand = await handleCommand(sock, message, text);
     if (wasCommand) return;
 

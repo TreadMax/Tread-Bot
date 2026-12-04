@@ -1,24 +1,16 @@
-// downloader.js — downloads videos/audio from links using yt-dlp.
-//
-// yt-dlp is a separate program (not an npm package). Your host has no terminal,
-// so this file downloads the yt-dlp binary by itself the first time (into ./bin)
-// and runs it for every download.
-
 const fs = require('fs');
 const path = require('path');
 const { spawn } = require('child_process');
 const { pipeline } = require('stream/promises');
 const { Readable } = require('stream');
 
-// ---------- settings (you can change these) ----------
-
-const MAX_MB = Number(process.env.DL_MAX_MB) || 64;            // biggest file we are willing to send
-const DOWNLOAD_TIMEOUT_MS = 3 * 60 * 1000;                     // give up after 3 minutes
-const BINARY_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;             // refresh yt-dlp at startup if older than 3 days
+const MAX_MB = Number(process.env.DL_MAX_MB) || 64;
+const DOWNLOAD_TIMEOUT_MS = 3 * 60 * 1000;
+const FORMAT_LIST_TIMEOUT_MS = 45 * 1000;
+const BINARY_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 const COOKIES_FILE = process.env.COOKIES_FILE || path.join(__dirname, 'cookies.txt');
 const PROXY = process.env.YTDLP_PROXY || '';
 
-// Only these sites are allowed (so nobody can make the bot fetch random/internal addresses)
 const ALLOWED_HOSTS = [
     'youtube.com', 'youtu.be',
     'tiktok.com',
@@ -34,8 +26,6 @@ const ALLOWED_HOSTS = [
     'threads.net', 'threads.com'
 ];
 
-// ---------- folders ----------
-
 const BIN_DIR = path.join(__dirname, 'bin');
 const WORK_DIR = path.join(__dirname, 'downloads');
 const TMP_DIR = path.join(WORK_DIR, '.tmp');
@@ -43,23 +33,17 @@ const TMP_DIR = path.join(WORK_DIR, '.tmp');
 const exeName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
 const BIN_PATH = process.env.YTDLP_PATH || path.join(BIN_DIR, exeName);
 
-// Start clean, and make temporary files go to our own folder.
-// (yt-dlp unpacks itself into the temp folder, and Baileys also uses it for media uploads.)
 fs.rmSync(WORK_DIR, { recursive: true, force: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
 fs.mkdirSync(BIN_DIR, { recursive: true });
 process.env.TMPDIR = TMP_DIR;
 
-// ---------- links ----------
-
-// First http(s) link inside a text (trailing punctuation removed)
 function findUrl(text) {
     const match = String(text || '').match(/https?:\/\/[^\s<>"'`]+/i);
     if (!match) return null;
     return match[0].replace(/[)\]}>.,;:!?،؛]+$/u, '');
 }
 
-// Returns a URL object if the link is on an allowed site, otherwise null
 function getAllowedUrl(text) {
     let url;
     try {
@@ -73,8 +57,6 @@ function getAllowedUrl(text) {
     const ok = ALLOWED_HOSTS.some(allowed => host === allowed || host.endsWith('.' + allowed));
     return ok ? url : null;
 }
-
-// ---------- the yt-dlp program ----------
 
 function pickAsset() {
     if (process.platform === 'win32') return 'yt-dlp.exe';
@@ -114,7 +96,6 @@ async function downloadBinary(dest) {
     throw lastError;
 }
 
-// Runs yt-dlp with the given arguments
 function run(args, timeoutMs) {
     return new Promise((resolve, reject) => {
         const child = spawn(BIN_PATH, args, {
@@ -135,7 +116,7 @@ function run(args, timeoutMs) {
         child.stdout.on('data', (d) => { stdout = keepEnd(stdout + d); });
         child.stderr.on('data', (d) => { stderr = keepEnd(stderr + d); });
 
-        child.on('error', (err) => {          // e.g. ENOENT (missing) or EACCES (not executable)
+        child.on('error', (err) => {
             clearTimeout(timer);
             reject(err);
         });
@@ -150,7 +131,6 @@ function run(args, timeoutMs) {
 
 let readyPromise = null;
 
-// Makes sure yt-dlp exists and works. Safe to call many times.
 function ensureReady() {
     if (!readyPromise) {
         readyPromise = (async () => {
@@ -171,14 +151,12 @@ function ensureReady() {
             const { stdout } = await run(['--version'], 60000);
             console.log(`[downloader] yt-dlp is ready (version ${stdout.trim()})`);
         })().catch((err) => {
-            readyPromise = null;              // try again next time
+            readyPromise = null;
             throw err;
         });
     }
     return readyPromise;
 }
-
-// ---------- one download at a time (the host has little memory) ----------
 
 let busy = false;
 function tryAcquire() {
@@ -190,12 +168,124 @@ function release() {
     busy = false;
 }
 
-// ---------- downloading ----------
-
-function buildArgs(url, outDir, audioOnly) {
+function baseArgs(url) {
     const host = url.hostname.toLowerCase();
     const isYouTube = host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com');
 
+    const args = [
+        '--no-playlist',
+        '--no-warnings',
+        '--no-progress',
+        '--no-mtime',
+        '--socket-timeout', '20'
+    ];
+
+    if (isYouTube) args.push('--js-runtimes', `node:${process.execPath}`);
+    if (fs.existsSync(COOKIES_FILE)) args.push('--cookies', COOKIES_FILE);
+    if (PROXY) args.push('--proxy', PROXY);
+
+    args.push(url.href);
+    return args;
+}
+
+function explainError(err, fallbackMsg = 'Link is not working or unavailable.') {
+    const text = `${err.stderr || ''} ${err.message || ''}`.toLowerCase();
+
+    if (err.code === 'TIMEOUT') return 'Request timed out. Try again.';
+    if (err.code === 'ENOENT' || err.code === 'EACCES') return 'Downloader is not available on this server.';
+    if (text.includes('not a bot') || text.includes('confirm you')) {
+        return 'This platform blocked the server. Try another link.';
+    }
+    if (text.includes('private')) return 'This media is private.';
+    if (text.includes('login required') || text.includes('rate-limit reached') || text.includes('log in') || text.includes('cookies')) {
+        return 'Login is required for this link.';
+    }
+    if (text.includes('unsupported url')) return 'This link is not supported.';
+    if (text.includes('unavailable') || text.includes('removed') || text.includes('not found') || text.includes('404')) {
+        return 'This link is unavailable or removed.';
+    }
+    return fallbackMsg;
+}
+
+function extractJsonObject(text) {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start === -1 || end === -1 || end <= start) {
+        throw new Error('No JSON object found in yt-dlp output');
+    }
+    return JSON.parse(text.slice(start, end + 1));
+}
+
+async function listFormats(url) {
+    await ensureReady();
+
+    try {
+        const args = ['--dump-single-json', ...baseArgs(url)];
+        const { stdout } = await run(args, FORMAT_LIST_TIMEOUT_MS);
+
+        const info = extractJsonObject(stdout);
+        const rawFormats = Array.isArray(info.formats) ? info.formats : [];
+        const seenLabels = new Set();
+        const videoOptions = [];
+
+        const candidates = rawFormats
+            .filter(f => f && f.format_id && f.vcodec && f.vcodec !== 'none')
+            .sort((a, b) => (Number(b.height) || 0) - (Number(a.height) || 0));
+
+        for (const f of candidates) {
+            const height = Number(f.height) || 0;
+            const ext = f.ext || 'mp4';
+            const label = height ? `${height}p (${ext})` : `${f.format_note || f.format_id} (${ext})`;
+            if (seenLabels.has(label)) continue;
+            seenLabels.add(label);
+
+            const sizeBytes = Number(f.filesize || f.filesize_approx) || 0;
+            if (sizeBytes && sizeBytes > MAX_MB * 1024 * 1024) continue;
+
+            const hasAudio = f.acodec && f.acodec !== 'none';
+            const selector = hasAudio ? String(f.format_id) : `${f.format_id}+ba[ext=m4a]/${f.format_id}+ba/b`;
+
+            videoOptions.push({
+                label,
+                formatSelector: selector,
+                ext
+            });
+
+            if (videoOptions.length >= 6) break;
+        }
+
+        const hasAudioStream =
+            rawFormats.some(f => f && f.acodec && f.acodec !== 'none') ||
+            Boolean(info.url);
+
+        if (videoOptions.length === 0 && info.url) {
+            videoOptions.push({
+                label: info.height ? `${info.height}p (${info.ext || 'mp4'})` : `Best (${info.ext || 'mp4'})`,
+                formatSelector: 'b[ext=mp4]/b',
+                ext: info.ext || 'mp4'
+            });
+        }
+
+        if (videoOptions.length === 0 && !hasAudioStream) {
+            throw Object.assign(new Error('no formats'), {
+                userMessage: 'No formats available for this link.'
+            });
+        }
+
+        return {
+            title: (info.title || '').trim(),
+            videoOptions,
+            hasAudio: hasAudioStream
+        };
+    } catch (err) {
+        if (!err.userMessage) {
+            err.userMessage = explainError(err, 'Link is not working.');
+        }
+        throw err;
+    }
+}
+
+function buildDownloadArgs(url, outDir, option) {
     const args = [
         '--no-playlist',
         '--no-warnings',
@@ -209,17 +299,15 @@ function buildArgs(url, outDir, audioOnly) {
         '--print', 'after_move:%(filepath)s|~|%(title)s'
     ];
 
-    if (audioOnly) {
-        // No ffmpeg on the host, so we take an audio-only stream as it is (usually .m4a)
+    if (option.mode === 'audio') {
         args.push('-f', 'ba[ext=m4a]/ba/b');
     } else {
-        // One file that already has video + audio, up to ~720p, H.264 preferred (plays everywhere)
-        args.push('-f', 'b[ext=mp4]/b', '-S', 'res:720,vcodec:h264');
+        args.push('-f', option.formatSelector || 'b[ext=mp4]/b');
     }
 
-    // YouTube needs a JavaScript runtime; we use the Node that is running the bot
+    const host = url.hostname.toLowerCase();
+    const isYouTube = host === 'youtu.be' || host === 'youtube.com' || host.endsWith('.youtube.com');
     if (isYouTube) args.push('--js-runtimes', `node:${process.execPath}`);
-
     if (fs.existsSync(COOKIES_FILE)) args.push('--cookies', COOKIES_FILE);
     if (PROXY) args.push('--proxy', PROXY);
 
@@ -227,38 +315,15 @@ function buildArgs(url, outDir, audioOnly) {
     return args;
 }
 
-// Turns a technical error into a friendly Arabic message
-function explainError(err) {
-    const text = `${err.stderr || ''} ${err.message || ''}`.toLowerCase();
-
-    if (err.code === 'TIMEOUT') return 'التحميل أخد وقت طويل وأوقفتو. جرب رابط تاني أو بعد شوية.';
-    if (err.code === 'ENOENT' || err.code === 'EACCES') return 'أداة التحميل ما شغالة على السيرفر دا (yt-dlp).';
-    if (text.includes('not a bot') || text.includes('confirm you')) {
-        return 'يوتيوب حاجب السيرفر دا (بيحجب سيرفرات الاستضافة). جرب تيك توك أو انستغرام.';
-    }
-    if (text.includes('private')) return 'الفيديو دا خاص (Private) وما بقدر أحملو.';
-    if (text.includes('login required') || text.includes('rate-limit reached') || text.includes('log in') || text.includes('cookies')) {
-        return 'الموقع دا طالب تسجيل دخول للفيديو دا (محتاج cookies).';
-    }
-    if (text.includes('unsupported url')) return 'الرابط دا ما مدعوم.';
-    if (text.includes('unavailable') || text.includes('removed') || text.includes('not found') || text.includes('404')) {
-        return 'الفيديو دا غير متاح أو اتمسح.';
-    }
-    if (text.includes('no video') || text.includes('there is no video')) return 'ما لقيت فيديو في الرابط دا (ممكن يكون صور بس).';
-    return 'ما قدرت أحمل الرابط دا.';
-}
-
-// Returns { filePath, title, ext, size, cleanup }. Call cleanup() when you finished sending the file.
-async function download(url, { audioOnly = false } = {}) {
+async function download(url, option = {}) {
     await ensureReady();
 
     const jobDir = fs.mkdtempSync(path.join(WORK_DIR, 'job-'));
     const cleanup = () => fs.rmSync(jobDir, { recursive: true, force: true });
 
     try {
-        const { stdout } = await run(buildArgs(url, jobDir, audioOnly), DOWNLOAD_TIMEOUT_MS);
+        const { stdout } = await run(buildDownloadArgs(url, jobDir, option), DOWNLOAD_TIMEOUT_MS);
 
-        // The printed line looks like:  /path/file.mp4|~|Video title
         let filePath = null;
         let title = '';
         const line = stdout.split('\n').map(l => l.trim()).filter(l => l.includes('|~|')).pop();
@@ -268,7 +333,6 @@ async function download(url, { audioOnly = false } = {}) {
             if (fs.existsSync(printedPath)) filePath = printedPath;
         }
 
-        // Fallback: take the biggest finished file in the job folder
         if (!filePath) {
             const files = fs.readdirSync(jobDir)
                 .filter(name => !/\.(part|ytdl|json|temp)$/i.test(name))
@@ -279,13 +343,15 @@ async function download(url, { audioOnly = false } = {}) {
 
         if (!filePath) {
             throw Object.assign(new Error('no output file'), {
-                userMessage: `ما نزل ملف. ممكن الحجم أكبر من ${MAX_MB}MB أو الرابط ما فيهو فيديو.`
+                userMessage: `File exceeds ${MAX_MB}MB or could not be saved.`
             });
         }
 
         const size = fs.statSync(filePath).size;
         if (size > MAX_MB * 1024 * 1024) {
-            throw Object.assign(new Error('file too large'), { userMessage: `الملف أكبر من ${MAX_MB}MB وما بقدر أرسلو.` });
+            throw Object.assign(new Error('file too large'), {
+                userMessage: `File exceeds the ${MAX_MB}MB limit.`
+            });
         }
 
         return { filePath, title, ext: path.extname(filePath).slice(1).toLowerCase(), size, cleanup };
@@ -293,7 +359,7 @@ async function download(url, { audioOnly = false } = {}) {
         cleanup();
         if (!err.userMessage) {
             console.error('[downloader] yt-dlp failed:', String(err.stderr || err.message).slice(-800));
-            err.userMessage = explainError(err);
+            err.userMessage = explainError(err, 'Download failed.');
         }
         throw err;
     }
@@ -303,6 +369,7 @@ module.exports = {
     findUrl,
     getAllowedUrl,
     ensureReady,
+    listFormats,
     download,
     tryAcquire,
     release,
