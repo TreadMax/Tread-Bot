@@ -5,14 +5,20 @@ module.exports = {
 
     async execute(client, message) {
         const startTime = Date.now();
-        const sentMessage = await message.reply('🏓 Pong!');
-        const endTime = Date.now();
-        const latency = endTime - startTime;
+        const sent = await message.reply('🏓 Pong!');
+        const latency = Date.now() - startTime;
         const uptimeSeconds = Math.floor(process.uptime());
-        await sentMessage.edit(
-            `🏓 Pong!\n` + 
+
+        const finalText =
+            `🏓 Pong!\n` +
             `Response Time: ${latency} ms\n` +
-            `Uptime: ${uptimeSeconds} seconds`
-        );
+            `Uptime: ${uptimeSeconds} seconds`;
+
+        try {
+            await message.edit(sent.key, finalText);
+        } catch (err) {
+            // If editing is not possible, just send the details as a new message
+            await message.reply(finalText);
+        }
     }
 };

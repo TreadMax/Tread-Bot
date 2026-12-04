@@ -1,52 +1,27 @@
 // quoteContext.js — extracts context from a replied-to (quoted) WhatsApp message
 
 function describeMediaType(quoted) {
-    const type = quoted.type || 'media';
-    if (type === 'sticker') {
-        return '[A WhatsApp sticker with no text]';
-    }
-    if (type === 'image') {
-        return '[An image with no caption/text]';
-    }
-    if (type === 'video') {
-        return '[A video with no caption/text]';
-    }
-    return `[Media message of type: ${type}]`;
+    if (quoted.type === 'sticker') return '[A WhatsApp sticker with no text]';
+    if (quoted.type === 'image') return '[An image with no caption/text]';
+    if (quoted.type === 'video') return '[A video with no caption/text]';
+    return `[Media message of type: ${quoted.type}]`;
 }
 
-async function getQuotedContext(message) {
-    if (!message || !message.hasQuotedMsg) {
-        return null;
+// message.quoted is prepared by adapter.js, so nothing async happens here
+function getQuotedContext(message) {
+    const quoted = message && message.quoted;
+    if (!quoted) return null;
+
+    // Raw ids are meaningless numbers (phone / LID), so we use a readable label
+    const sender = quoted.fromMe ? 'Bot (you)' : 'another member';
+
+    if (quoted.body) {
+        return { sender, text: quoted.body, type: quoted.type };
     }
-
-    try {
-        const quoted = await message.getQuotedMessage();
-        if (!quoted) return null;
-
-        const body = (quoted.body || '').trim();
-        const senderLabel = quoted.fromMe ? 'Bot' : (quoted.author || quoted.from || 'User');
-
-        if (body) {
-            return {
-                sender: senderLabel,
-                text: body,
-                type: quoted.type || 'chat'
-            };
-        }
-
-        if (quoted.hasMedia || quoted.type === 'sticker' || quoted.type === 'image' || quoted.type === 'video') {
-            return {
-                sender: senderLabel,
-                text: describeMediaType(quoted),
-                type: quoted.type || 'media'
-            };
-        }
-
-        return null;
-    } catch (err) {
-        console.error('[quoteContext] Failed to read quoted message:', err.message);
-        return null;
+    if (quoted.hasMedia) {
+        return { sender, text: describeMediaType(quoted), type: quoted.type };
     }
+    return null;
 }
 
 function formatPromptWithQuote(userPrompt, quotedContext) {

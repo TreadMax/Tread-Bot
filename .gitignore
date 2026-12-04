@@ -1,5 +1,9 @@
 node_modules/
-bot-session/
-baileys_auth/
 .env
+baileys_auth/
+bot-session/
+.wwebjs_cache/
+bin/
+downloads/
+cookies.txt
 *.log

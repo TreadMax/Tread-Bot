@@ -10,34 +10,27 @@ const SUPPORTED_IMAGE_MIMES = new Set([
     'image/heif'
 ]);
 
-async function extractImagePart(msg) {
-    if (!msg) return null;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MB safety limit
 
-    const isImageOrSticker =
-        msg.type === 'image' ||
-        msg.type === 'sticker' ||
-        Boolean(msg.hasMedia);
-
-    if (!isImageOrSticker) return null;
+// `target` is either the message itself or message.quoted (both have type + download())
+async function extractImagePart(target) {
+    if (!target || (target.type !== 'image' && target.type !== 'sticker')) return null;
 
     try {
-        const media = await msg.downloadMedia();
-        if (!media || !media.data || !media.mimetype) {
-            return null;
-        }
+        const media = await target.download();
+        if (!media || !media.buffer) return null;
 
-        // Only pass supported image/sticker mime types as inlineData
-        if (!SUPPORTED_IMAGE_MIMES.has(media.mimetype.toLowerCase())) {
-            return null;
-        }
+        const mime = (media.mimetype || '').toLowerCase();
+        if (!SUPPORTED_IMAGE_MIMES.has(mime)) return null;
+        if (media.buffer.length > MAX_IMAGE_BYTES) return null;
 
         return {
             inlineData: {
-                data: media.data,
-                mimeType: media.mimetype
+                data: media.buffer.toString('base64'),
+                mimeType: mime
             },
-            kind: msg.type || 'image',
-            mimeType: media.mimetype
+            kind: target.type,
+            mimeType: mime
         };
     } catch (err) {
         console.error('[mediaContext] Failed to download media:', err.message);
@@ -45,27 +38,15 @@ async function extractImagePart(msg) {
     }
 }
 
-// Checks current message first, then quoted message if present
+// Checks the current message first, then the quoted message if present
 async function getVisualInput(message) {
     if (!message) return null;
 
-    // 1. Check current message if it's an image or sticker
-    if (message.type === 'image' || message.type === 'sticker') {
-        const currentPart = await extractImagePart(message);
-        if (currentPart) return currentPart;
-    }
+    const current = await extractImagePart(message);
+    if (current) return current;
 
-    // 2. Otherwise check quoted message if replying to an image or sticker
-    if (message.hasQuotedMsg) {
-        try {
-            const quoted = await message.getQuotedMessage();
-            if (quoted && (quoted.type === 'image' || quoted.type === 'sticker' || quoted.hasMedia)) {
-                const quotedPart = await extractImagePart(quoted);
-                if (quotedPart) return quotedPart;
-            }
-        } catch (err) {
-            console.error('[mediaContext] Failed to read quoted media:', err.message);
-        }
+    if (message.quoted) {
+        return extractImagePart(message.quoted);
     }
 
     return null;

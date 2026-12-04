@@ -6,10 +6,11 @@ module.exports = {
             name: 'tread-whatsapp-bot',
             script: './index.js',
             cwd: __dirname,
-            instances: 1,
+            instances: 1,                  // NEVER more than 1: two copies fight over the same WhatsApp session
             autorestart: true,
             watch: false,
-            max_memory_restart: '1G',
+            max_memory_restart: '500M',
+            restart_delay: 5000,
             env: {
                 NODE_ENV: 'production'
             }
