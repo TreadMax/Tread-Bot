@@ -208,12 +208,46 @@ function explainError(err, fallbackMsg = 'Link is not working or unavailable.') 
 }
 
 function extractJsonObject(text) {
-    const start = text.indexOf('{');
-    const end = text.lastIndexOf('}');
-    if (start === -1 || end === -1 || end <= start) {
+    const str = String(text || '');
+    const start = str.indexOf('{');
+    if (start === -1) {
         throw new Error('No JSON object found in yt-dlp output');
     }
-    return JSON.parse(text.slice(start, end + 1));
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+
+    for (let i = start; i < str.length; i++) {
+        const ch = str[i];
+
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+
+        if (ch === '\\' && inString) {
+            escaped = true;
+            continue;
+        }
+
+        if (ch === '"') {
+            inString = !inString;
+            continue;
+        }
+
+        if (!inString) {
+            if (ch === '{') depth++;
+            else if (ch === '}') {
+                depth--;
+                if (depth === 0) {
+                    return JSON.parse(str.slice(start, i + 1));
+                }
+            }
+        }
+    }
+
+    throw new Error('Incomplete JSON object in yt-dlp output');
 }
 
 async function listFormats(url) {
