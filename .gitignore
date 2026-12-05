@@ -1,9 +1,26 @@
-node_modules/
+# secrets and sessions
 .env
+.env.*
+!.env.example
 baileys_auth/
 bot-session/
 .wwebjs_cache/
-bin/
-downloads/
 cookies.txt
+
+# runtime data
+node_modules/
+data/
+backups/
+logs/
+downloads/
+bin/
+test/.tmp/
 *.log
+*.zip
+repomix-output.xml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

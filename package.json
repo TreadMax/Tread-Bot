@@ -1,13 +1,22 @@
 {
-  "name": "bot",
-  "version": "1.0.0",
-  "description": "Tread WhatsApp bot (Baileys + Gemini)",
+  "name": "tread-bot",
+  "version": "2.0.0",
+  "description": "Tread WhatsApp AI bot (Baileys + AgentRouter GPT/DeepSeek + Gemini), Sudanese-Arabic persona, unified memory and media tools.",
   "main": "index.js",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test test/",
+    "check": "node scripts/check.js"
   },
-  "keywords": [],
-  "author": "",
+  "keywords": [
+    "whatsapp",
+    "baileys",
+    "ai",
+    "gemini",
+    "agentrouter",
+    "sudanese-arabic"
+  ],
+  "author": "Tread",
   "license": "ISC",
   "type": "commonjs",
   "engines": {

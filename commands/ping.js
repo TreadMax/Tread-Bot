@@ -1,23 +1,29 @@
+'use strict';
+
+const { formatDuration } = require('../src/utils/time');
+
 module.exports = {
     name: 'ping',
     aliases: ['بنق', 'بنغ'],
-    description: 'Ping the bot to check if it is online.',
+    description: 'Check that the bot is online.',
+    category: 'general',
+    maintenanceAllowed: true,
 
-    async execute(client, message) {
+    async execute(client, message, argsText, ctx) {
         const startTime = Date.now();
         const sent = await message.reply('🏓 Pong!');
         const latency = Date.now() - startTime;
-        const uptimeSeconds = Math.floor(process.uptime());
-
-        const finalText =
-            `🏓 Pong!\n` +
-            `Response Time: ${latency} ms\n` +
-            `Uptime: ${uptimeSeconds} seconds`;
+        const aiStatus = ctx?.ai?.status ? ctx.ai.status() : { enabled: false, mode: 'disabled' };
+        const finalText = [
+            '🏓 *Pong!*',
+            `زمن الرد: ${latency} ms`,
+            `شغال من: ${formatDuration(process.uptime() * 1000, 'ar')}`,
+            `AI: ${aiStatus.enabled ? `${aiStatus.mode} (${aiStatus.activeProvider || 'لسه ما استخدم'})` : 'مقفول'}`
+        ].join('\n');
 
         try {
             await message.edit(sent.key, finalText);
-        } catch (err) {
-            // If editing is not possible, just send the details as a new message
+        } catch (_) {
             await message.reply(finalText);
         }
     }

@@ -1,55 +1,70 @@
-// Turns an image into a WhatsApp sticker.
-// Uses the "sharp" library for the conversion (images and GIFs; videos are not supported yet).
+'use strict';
+
+const fs = require('node:fs');
+const { getMediaTarget, downloadTarget, writeTemp, removeDir } = require('../src/commands/helpers');
+const { toSticker } = require('../src/media/imageOps');
+const { videoToSticker } = require('../src/media/video');
+const { ensureFfmpeg } = require('../src/media/ffmpeg');
 
 module.exports = {
     name: 'sticker',
     aliases: ['ملصق', 'ستيكر'],
-    description: 'Turn an image into a sticker (caption an image with the command, or reply to an image).',
+    description: 'Turn an image, GIF or short video into a WhatsApp sticker.',
+    category: 'media',
 
-    async execute(client, message) {
-        // Prefer the message's own media, otherwise the message it replies to
-        const target = message.hasMedia
-            ? message
-            : (message.quoted && message.quoted.hasMedia ? message.quoted : null);
-
+    async execute(client, message, argsText, ctx) {
+        const target = getMediaTarget(message, ['image', 'sticker', 'video']);
         if (!target) {
-            await message.reply('❌ أرسل صورة مع كلمة *!ملصق*، أو اعمل رد (Reply) على صورة موجودة.');
+            await message.reply('❌ أرسل صورة/فيديو مع كلمة *!sticker*، أو اعمل رد على الميديا.');
             return;
         }
 
-        if (target.type !== 'image' && target.type !== 'sticker') {
-            await message.reply('❌ هسي بقدر أحوّل الصور بس، الفيديو لسه ما مدعوم.');
+        const actor = ctx.permissions.getActorId(message);
+        const rate = ctx.mediaLimiter.consume(`media:${actor}`, ctx.config.security.mediaRateLimit, ctx.config.security.mediaRateWindowMs);
+        if (!rate.allowed) {
+            const seconds = Math.max(1, Math.ceil(rate.retryAfterMs / 1000));
+            await message.reply(`⏳ استنى ${seconds} ثانية.`);
             return;
         }
 
-        await message.reply('⏳ شغال على الملصق يا زول...');
-
-        const media = await target.download();
-        if (!media) {
-            await message.reply('❌ ما قدرت أحمل الصورة/الملصق دا هسي، جرب رسلو تاني.');
-            return;
-        }
-
-        let webp = media.buffer;
-
-        // Already a webp (e.g. an existing sticker): send as it is.
-        // Anything else: convert to a 512x512 webp.
-        if (media.mimetype !== 'image/webp') {
-            let sharp;
-            try {
-                sharp = require('sharp');
-            } catch (err) {
-                console.error('[sticker] sharp is not installed:', err.message);
-                await message.reply('❌ خاصية الملصقات ما شغالة على السيرفر (مكتبة sharp ما متثبتة).');
+        await message.react('⏳');
+        let tempDir = null;
+        try {
+            const media = await downloadTarget(target);
+            if (!media) {
+                await message.reply('❌ ما قدرت أنزل الميديا دي.');
+                return;
+            }
+            if (media.buffer.length > ctx.config.media.maxImageMb * 1024 * 1024 && target.type !== 'video') {
+                await message.reply('❌ الصورة كبيرة شديد.');
                 return;
             }
 
-            webp = await sharp(media.buffer, { animated: media.mimetype === 'image/gif' })
-                .resize(512, 512, { fit: 'contain', background: { r: 0, g: 0, b: 0, alpha: 0 } })
-                .webp({ quality: 80 })
-                .toBuffer();
+            if (target.type === 'video') {
+                const ffmpeg = await ensureFfmpeg();
+                if (!ffmpeg.available) {
+                    await message.reply('❌ تحويل الفيديو لملصق يحتاج ffmpeg، وهو غير متوفر على السيرفر.');
+                    return;
+                }
+                const temp = writeTemp(media.buffer, 'mp4', 'tread-sticker-');
+                tempDir = temp.dir;
+                const result = await videoToSticker(temp.file);
+                const buffer = fs.readFileSync(result.filePath);
+                removeDir(result.dir);
+                await message.send({ sticker: buffer });
+            } else if (target.type === 'sticker' && media.mimetype === 'image/webp') {
+                await message.send({ sticker: media.buffer });
+            } else {
+                const sticker = await toSticker(media.buffer, { animated: media.mimetype === 'image/gif' });
+                await message.send({ sticker });
+            }
+            await message.react('✅');
+        } catch (error) {
+            console.error('[sticker] failed:', error.message);
+            await message.react('❌');
+            await message.reply(`❌ ما قدرت أعمل الملصق. ${error.userMessage || ''}`.trim());
+        } finally {
+            if (tempDir) removeDir(tempDir);
         }
-
-        await message.send({ sticker: webp });
     }
 };

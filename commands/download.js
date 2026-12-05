@@ -1,12 +1,22 @@
-const path = require('path');
-const { findUrl, getAllowedUrl, listFormats, download, tryAcquire, release, ensureReady } = require('../downloader');
-const { isAllowedByCooldown } = require('../cooldown');
+'use strict';
 
-const COOLDOWN_MS = 15000;
+const path = require('node:path');
+const crypto = require('node:crypto');
+const {
+    findUrl,
+    getAllowedUrl,
+    listFormats,
+    download,
+    searchAndDownload,
+    cancelDownload,
+    listDownloads
+} = require('../downloader');
+const { RateLimiter } = require('../src/security/rateLimiter');
+
 const PENDING_TTL_MS = 3 * 60 * 1000;
 const pendingSelections = new Map();
-
-ensureReady().catch((err) => console.error('[downloader] Not ready yet:', err.message));
+const activeJobs = new Map();
+const limiter = new RateLimiter();
 
 const MIME_BY_EXT = {
     mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/mp4',
@@ -15,23 +25,18 @@ const MIME_BY_EXT = {
 };
 
 function isAudioRequested(text) {
-    return /(^|\s)(audio|mp3|music|صوت|اغنية|أغنية)(\s|$)/i.test(String(text || ''));
+    return /(^|\s)(audio|mp3|music|صوت|اغنية|أغنية|سمعني)(\s|$)/i.test(String(text || ''));
 }
 
 function buildMenuText(title, videoOptions, hasAudio) {
     const lines = [];
     if (title) lines.push(`🎬 *${title.slice(0, 120)}*`);
-    lines.push('Choose a quality or *audio*:');
+    lines.push('اختار الجودة أو اكتب *audio*:');
     lines.push('');
-
-    videoOptions.forEach((opt, idx) => {
-        lines.push(`${idx + 1}. ${opt.label}`);
-    });
-
-    if (hasAudio) {
-        lines.push('• *audio*');
-    }
-
+    videoOptions.forEach((option, index) => lines.push(`${index + 1}. ${option.label}`));
+    if (hasAudio) lines.push('• *audio*');
+    lines.push('');
+    lines.push('للإلغاء: `!dl cancel`');
     return lines.join('\n');
 }
 
@@ -41,13 +46,11 @@ function buildPayload(result, isAudio) {
     const caption = result.title ? result.title.slice(0, 150) : undefined;
 
     if (isAudio && ['m4a', 'mp3', 'aac', 'ogg', 'opus'].includes(result.ext)) {
-        return { audio: source, mimetype };
+        return { audio: source, mimetype, ptt: false };
     }
-
     if (['mp4', 'm4v', 'mov', 'webm', 'mkv'].includes(result.ext)) {
         return { video: source, mimetype, caption };
     }
-
     return {
         document: source,
         mimetype,
@@ -59,28 +62,108 @@ function buildPayload(result, isAudio) {
 function resolveChoice(entry, rawText) {
     const choice = String(rawText || '').trim().toLowerCase();
     if (!choice) return null;
-
-    if (choice === 'audio' && entry.hasAudio) {
-        return { mode: 'audio', label: 'audio' };
-    }
-
-    const num = Number(choice);
-    if (Number.isInteger(num) && num >= 1 && num <= entry.videoOptions.length) {
-        const picked = entry.videoOptions[num - 1];
+    if (choice === 'audio' && entry.hasAudio) return { mode: 'audio', label: 'audio' };
+    const number = Number(choice);
+    if (Number.isInteger(number) && number >= 1 && number <= entry.videoOptions.length) {
+        const picked = entry.videoOptions[number - 1];
         return { mode: 'video', label: picked.label, formatSelector: picked.formatSelector };
     }
-
     return null;
 }
 
-async function openQualityMenu(message, url) {
-    await message.react('⏳');
+function progressText(progress, title = '') {
+    const percent = Number.isFinite(progress?.percent) ? `${progress.percent.toFixed(1)}%` : '';
+    const speed = progress?.speed || '';
+    const eta = progress?.eta || '';
+    return [
+        '⬇️ جاري التحميل...',
+        title ? `🎬 ${title.slice(0, 100)}` : '',
+        [percent, speed, eta ? `متبقي ${eta}` : ''].filter(Boolean).join(' · ')
+    ].filter(Boolean).join('\n');
+}
 
+async function updateStatus(controllerMessage, statusMessage, text) {
+    if (!statusMessage) return;
+    try { await controllerMessage.edit?.(statusMessage.key, text); } catch (_) { /* optional */ }
+}
+
+async function sendResult(message, result, mode) {
+    const payload = buildPayload(result, mode === 'audio');
+    await message.reply(payload);
+}
+
+async function downloadWithProgress(message, url, option = {}) {
+    const actor = message.sender || message.from;
+    const key = `${message.from}::${actor}`;
+    const jobId = crypto.randomUUID();
+    let statusMessage = null;
+    activeJobs.set(key, { jobId, startedAt: Date.now() });
+
+    try {
+        statusMessage = await message.reply('⬇️ بديت التحميل...');
+        const result = await download(url, {
+            ...option,
+            jobId,
+            onProgress: progress => updateStatus(message, statusMessage, progressText(progress, option.title))
+        });
+        await updateStatus(message, statusMessage, '✅ التحميل اكتمل، بجهز الملف للإرسال...');
+        await sendResult(message, result, option.mode);
+        await updateStatus(message, statusMessage, `✅ تم · ${result.title ? result.title.slice(0, 100) : result.ext.toUpperCase()}`);
+        result.cleanup();
+        return result;
+    } catch (error) {
+        await updateStatus(message, statusMessage, `❌ ${error.userMessage || 'التحميل فشل.'}`);
+        if (!statusMessage) await message.reply(`❌ ${error.userMessage || 'التحميل فشل.'}`);
+        throw error;
+    } finally {
+        const current = activeJobs.get(key);
+        if (current?.jobId === jobId) activeJobs.delete(key);
+    }
+}
+
+async function downloadSearchWithProgress(message, query, option = {}) {
+    const actor = message.sender || message.from;
+    const key = `${message.from}::${actor}`;
+    const jobId = crypto.randomUUID();
+    let statusMessage = null;
+    activeJobs.set(key, { jobId, startedAt: Date.now() });
+
+    try {
+        statusMessage = await message.reply(`🔎 بديت أدور على: ${query.slice(0, 100)}`);
+        const result = await searchAndDownload(query, {
+            ...option,
+            jobId,
+            onProgress: progress => updateStatus(message, statusMessage, progressText(progress, query))
+        });
+        await updateStatus(message, statusMessage, '✅ لقيتها، بجهز الملف...');
+        await sendResult(message, result, option.mode || 'audio');
+        await updateStatus(message, statusMessage, `✅ تم · ${result.title ? result.title.slice(0, 100) : 'الصوت'}`);
+        result.cleanup();
+        return result;
+    } catch (error) {
+        await updateStatus(message, statusMessage, `❌ ${error.userMessage || 'ما قدرت أجيب الملف.'}`);
+        if (!statusMessage) await message.reply(`❌ ${error.userMessage || 'ما قدرت أجيب الملف.'}`);
+        throw error;
+    } finally {
+        const current = activeJobs.get(key);
+        if (current?.jobId === jobId) activeJobs.delete(key);
+    }
+}
+
+async function openQualityMenu(message, url) {
+    const actor = message.sender || message.from;
+    const rate = limiter.consume(`dl:${message.from}:${actor}`, 5, 60000);
+    if (!rate.allowed) {
+        const seconds = Math.max(1, Math.ceil(rate.retryAfterMs / 1000));
+        await message.reply(`⏳ استنى ${seconds} ثانية قبل ما تطلب تحميل تاني.`);
+        return;
+    }
+
+    await message.react('⏳');
     try {
         const meta = await listFormats(url);
         const menuText = buildMenuText(meta.title, meta.videoOptions, meta.hasAudio);
-
-        const key = `${message.from}::${message.sender || message.from}`;
+        const key = `${message.from}::${actor}`;
         pendingSelections.set(key, {
             url,
             linkMessage: message,
@@ -89,115 +172,105 @@ async function openQualityMenu(message, url) {
             hasAudio: meta.hasAudio,
             createdAt: Date.now()
         });
-
         await message.reply(menuText);
         await message.react('✅');
-    } catch (err) {
-        console.error('[download] listFormats failed:', err.message);
+    } catch (error) {
+        console.error('[download] listFormats failed:', error.message);
         await message.react('❌');
-        await message.reply(err.userMessage || 'Link is not working.');
-    }
-}
-
-async function downloadDirect(linkMsg, url, mode) {
-    if (!isAllowedByCooldown('dl:' + linkMsg.from, linkMsg.sender || linkMsg.from, COOLDOWN_MS)) {
-        await linkMsg.react('⏳');
-        return;
-    }
-
-    if (!tryAcquire()) {
-        await linkMsg.react('⏳');
-        return;
-    }
-
-    await linkMsg.react('⏳');
-
-    let result = null;
-    try {
-        result = await download(url, { mode });
-        const payload = buildPayload(result, mode === 'audio');
-        await linkMsg.reply(payload);
-        await linkMsg.react('✅');
-    } catch (err) {
-        console.error('[download] failed:', err.message);
-        await linkMsg.react('❌');
-        await linkMsg.reply(err.userMessage || 'Download failed.');
-    } finally {
-        if (result) result.cleanup();
-        release();
+        await message.reply(error.userMessage || 'الرابط ما شغال.');
     }
 }
 
 async function handleQualitySelection(message, text) {
     const trimmed = String(text || '').trim();
     if (!trimmed) return false;
-
     const key = `${message.from}::${message.sender || message.from}`;
     const entry = pendingSelections.get(key);
     if (!entry) return false;
-
     if (Date.now() - entry.createdAt > PENDING_TTL_MS) {
         pendingSelections.delete(key);
         return false;
     }
-
     const chosen = resolveChoice(entry, trimmed);
     if (!chosen) return false;
 
     pendingSelections.delete(key);
     await message.react('⏳');
-
-    let result = null;
     try {
-        result = await download(entry.url, chosen);
-        const payload = buildPayload(result, chosen.mode === 'audio');
-        await message.reply(payload);
+        await downloadWithProgress(message, entry.url, { ...chosen, title: entry.title });
         await message.react('✅');
-        if (entry.linkMessage) {
-            await entry.linkMessage.react('✅');
-        }
-    } catch (err) {
-        console.error('[download] selection failed:', err.message);
+        if (entry.linkMessage) await entry.linkMessage.react('✅').catch(() => {});
+    } catch (error) {
         await message.react('❌');
-        await message.reply(err.userMessage || 'Download failed.');
-    } finally {
-        if (result) result.cleanup();
-        release();
     }
-
     return true;
 }
 
 module.exports = {
     name: 'dl',
     aliases: ['download', 'تحميل', 'تنزيل', 'نزل', 'حمل'],
-    description: 'Show available qualities or download audio/video.',
+    description: 'Download video/audio from a supported link.',
+    usage: 'dl [audio] <link> | dl cancel | dl status',
+    category: 'media',
+
     handleQualitySelection,
     openQualityMenu,
-    downloadDirect,
 
-    async execute(client, message, argsText) {
-        const wantsAudio = isAudioRequested(argsText);
-        const rawLink = findUrl(argsText) || (message.quoted ? findUrl(message.quoted.body) : null);
+    async execute(client, message, argsText, ctx) {
+        const args = String(argsText || '').trim();
+        const lower = args.toLowerCase();
 
-        if (!rawLink) {
-            await message.react('❌');
-            await message.reply('Invalid or missing link.');
+        if (lower === 'cancel' || lower === 'الغاء' || lower === 'إلغاء') {
+            const key = `${message.from}::${message.sender || message.from}`;
+            const job = activeJobs.get(key);
+            if (!job) {
+                await message.reply('ما في تحميل شغال هنا هسي.');
+                return;
+            }
+            const cancelled = cancelDownload(job.jobId);
+            await message.reply(cancelled ? '🛑 طلبت إلغاء التحميل.' : 'ما قدرت ألغي التحميل دا.');
             return;
         }
 
+        if (lower === 'status' || lower === 'حالة') {
+            const jobs = listDownloads();
+            await message.reply(jobs.length
+                ? `📥 *التحميلات النشطة*\n${jobs.map(job => `• ${job.id.slice(0, 8)} — ${job.state}`).join('\n')}`
+                : 'ما في تحميلات نشطة.');
+            return;
+        }
+
+        const rawLink = findUrl(args) || (message.quoted ? findUrl(message.quoted.body) : null);
+        if (!rawLink) {
+            await message.reply('الاستخدام: `!dl <الرابط>` أو `!dl audio <الرابط>` أو اعمل رد على رسالة فيها رابط.');
+            return;
+        }
         const url = getAllowedUrl(rawLink);
         if (!url) {
             await message.react('❌');
-            await message.reply('Link is not supported.');
+            await message.reply('الرابط دا غير مدعوم.');
             return;
         }
 
-        if (wantsAudio) {
-            await downloadDirect(message, url, 'audio');
-            return;
+        if (ctx?.mediaLimiter) {
+            const actor = ctx.permissions.getActorId(message);
+            const rate = ctx.mediaLimiter.consume(`media:${actor}`, ctx.config.security.mediaRateLimit, ctx.config.security.mediaRateWindowMs);
+            if (!rate.allowed) {
+                const seconds = Math.max(1, Math.ceil(rate.retryAfterMs / 1000));
+                await message.reply(`⏳ استنى ${seconds} ثانية قبل ما تنزل حاجة تانية.`);
+                return;
+            }
         }
 
+        if (isAudioRequested(args)) {
+            try {
+                await downloadWithProgress(message, url, { mode: 'audio' });
+            } catch (_) { /* already reported */ }
+            return;
+        }
         await openQualityMenu(message, url);
     }
 };
+
+module.exports.downloadWithProgress = downloadWithProgress;
+module.exports.downloadSearchWithProgress = downloadSearchWithProgress;

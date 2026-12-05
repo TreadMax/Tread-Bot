@@ -162,9 +162,11 @@ function adaptMessage(sock, rawMsg) {
 
     return {
         raw: rawMsg,
+        rawKey: key,
         id: key.id,
         from: chatId,              // chat id (used as memory / cooldown key)
         isGroup,
+        groupSubject: '',
         sender,                    // main sender id
         senderNumbers,             // all known number-parts of the sender (for owner check)
         pushName: rawMsg.pushName || '',
@@ -177,6 +179,11 @@ function adaptMessage(sock, rawMsg) {
         quoted,
 
         download: () => downloadMedia(sock, rawMsg, info.mimetype),
+
+        // Delete this message (used by antilink/antispam; requires bot admin).
+        delete: async () => {
+            await sock.sendMessage(chatId, { delete: rawMsg.key });
+        },
 
         // Reply (quotes the original message)
         reply: async (content) => {
