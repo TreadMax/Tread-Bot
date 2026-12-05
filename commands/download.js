@@ -44,8 +44,8 @@ function buildPayload(result, isAudio) {
         return { audio: source, mimetype };
     }
 
-    if (['mp4', 'm4v', 'mov'].includes(result.ext)) {
-        return { video: source, mimetype: 'video/mp4', caption };
+    if (['mp4', 'm4v', 'mov', 'webm', 'mkv'].includes(result.ext)) {
+        return { video: source, mimetype, caption };
     }
 
     return {

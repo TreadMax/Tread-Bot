@@ -6,7 +6,9 @@ const { Readable } = require('stream');
 
 const MAX_MB = Number(process.env.DL_MAX_MB) || 64;
 const DOWNLOAD_TIMEOUT_MS = 3 * 60 * 1000;
-const FORMAT_LIST_TIMEOUT_MS = 45 * 1000;
+const FORMAT_LIST_TIMEOUT_MS = 60 * 1000;
+const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
+const MAX_STDERR_BYTES = 1024 * 1024;
 const BINARY_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
 const COOKIES_FILE = process.env.COOKIES_FILE || path.join(__dirname, 'cookies.txt');
 const PROXY = process.env.YTDLP_PROXY || '';
@@ -32,6 +34,10 @@ const TMP_DIR = path.join(WORK_DIR, '.tmp');
 
 const exeName = process.platform === 'win32' ? 'yt-dlp.exe' : 'yt-dlp';
 const BIN_PATH = process.env.YTDLP_PATH || path.join(BIN_DIR, exeName);
+
+const ffmpegExe = process.platform === 'win32' ? 'ffmpeg.exe' : 'ffmpeg';
+let ffmpegDir = null;          // directory to pass via --ffmpeg-location, null = rely on PATH
+let ffmpegAvailable = null;    // true / false after ensureReady()
 
 fs.rmSync(WORK_DIR, { recursive: true, force: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
@@ -96,25 +102,37 @@ async function downloadBinary(dest) {
     throw lastError;
 }
 
-function run(args, timeoutMs) {
+function runBinary(binPath, args, timeoutMs) {
     return new Promise((resolve, reject) => {
-        const child = spawn(BIN_PATH, args, {
+        const child = spawn(binPath, args, {
             env: { ...process.env, TMPDIR: TMP_DIR, TEMP: TMP_DIR, TMP: TMP_DIR },
             stdio: ['ignore', 'pipe', 'pipe'],
             windowsHide: true
         });
 
-        let stdout = '';
-        let stderr = '';
-        const keepEnd = (text) => (text.length > 200000 ? text.slice(-100000) : text);
+        // Collect raw Buffers instead of concatenating strings chunk by chunk:
+        // slicing a multi-byte UTF-8 character (Arabic titles!) at a chunk edge corrupts it.
+        const outChunks = [];
+        const errChunks = [];
+        let outSize = 0;
+
+        const getStdout = () => Buffer.concat(outChunks).toString('utf8');
+        const getStderr = () => {
+            const buf = Buffer.concat(errChunks);
+            return (buf.length > MAX_STDERR_BYTES ? buf.subarray(buf.length - MAX_STDERR_BYTES) : buf).toString('utf8');
+        };
 
         const timer = setTimeout(() => {
             child.kill('SIGKILL');
-            reject(Object.assign(new Error('timeout'), { code: 'TIMEOUT', stderr }));
+            reject(Object.assign(new Error('timeout'), { code: 'TIMEOUT', stderr: getStderr() }));
         }, timeoutMs);
 
-        child.stdout.on('data', (d) => { stdout = keepEnd(stdout + d); });
-        child.stderr.on('data', (d) => { stderr = keepEnd(stderr + d); });
+        child.stdout.on('data', (d) => {
+            if (outSize >= MAX_STDOUT_BYTES) return;
+            outChunks.push(d);
+            outSize += d.length;
+        });
+        child.stderr.on('data', (d) => { errChunks.push(d); });
 
         child.on('error', (err) => {
             clearTimeout(timer);
@@ -123,10 +141,87 @@ function run(args, timeoutMs) {
 
         child.on('close', (exitCode) => {
             clearTimeout(timer);
+            const stdout = getStdout();
+            const stderr = getStderr();
             if (exitCode === 0) return resolve({ stdout, stderr });
             reject(Object.assign(new Error(`yt-dlp exited with code ${exitCode}`), { exitCode, stderr, stdout }));
         });
     });
+}
+
+function run(args, timeoutMs) {
+    return runBinary(BIN_PATH, args, timeoutMs);
+}
+
+// Windows: winget installs ffmpeg under %LOCALAPPDATA%\Microsoft\WinGet\Packages,
+// and processes started before the install (PM2!) do not see the updated PATH.
+function findWingetFfmpeg() {
+    if (process.platform !== 'win32' || !process.env.LOCALAPPDATA) return null;
+    const root = path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Packages');
+    let packages;
+    try {
+        packages = fs.readdirSync(root);
+    } catch (_) {
+        return null;
+    }
+    for (const pkg of packages) {
+        if (!/^Gyan\.FFmpeg/i.test(pkg)) continue;
+        const pkgDir = path.join(root, pkg);
+        let versions;
+        try {
+            versions = fs.readdirSync(pkgDir);
+        } catch (_) {
+            continue;
+        }
+        for (const version of versions) {
+            const bin = path.join(pkgDir, version, 'bin', ffmpegExe);
+            if (fs.existsSync(bin)) return bin;
+        }
+    }
+    return null;
+}
+
+// Locate ffmpeg once. The bot can use a bundled copy in ./bin, FFMPEG_PATH, winget, or the PATH.
+async function detectFfmpeg() {
+    const fromEnv = (process.env.FFMPEG_PATH || '').trim();
+    if (fromEnv) {
+        try {
+            const stat = fs.statSync(fromEnv);
+            const bin = stat.isDirectory() ? path.join(fromEnv, ffmpegExe) : fromEnv;
+            await runBinary(bin, ['-version'], 15000);
+            ffmpegDir = stat.isDirectory() ? fromEnv : path.dirname(fromEnv);
+            return true;
+        } catch (_) { /* fall through */ }
+    }
+
+    if (fs.existsSync(path.join(BIN_DIR, ffmpegExe))) {
+        try {
+            await runBinary(path.join(BIN_DIR, ffmpegExe), ['-version'], 15000);
+            ffmpegDir = BIN_DIR;
+            return true;
+        } catch (_) { /* fall through */ }
+    }
+
+    const wingetBin = findWingetFfmpeg();
+    if (wingetBin) {
+        try {
+            await runBinary(wingetBin, ['-version'], 15000);
+            ffmpegDir = path.dirname(wingetBin);
+            return true;
+        } catch (_) { /* fall through */ }
+    }
+
+    try {
+        await runBinary(ffmpegExe, ['-version'], 15000);
+        ffmpegDir = null; // yt-dlp will find it on PATH
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+function ffmpegArgs() {
+    return ffmpegDir ? ['--ffmpeg-location', ffmpegDir] : [];
 }
 
 let readyPromise = null;
@@ -150,6 +245,14 @@ function ensureReady() {
 
             const { stdout } = await run(['--version'], 60000);
             console.log(`[downloader] yt-dlp is ready (version ${stdout.trim()})`);
+
+            ffmpegAvailable = await detectFfmpeg().catch(() => false);
+            if (ffmpegAvailable) {
+                console.log(`[downloader] ffmpeg is ready${ffmpegDir ? ` (${ffmpegDir})` : ' (from PATH)'}`);
+            } else {
+                console.warn('[downloader] ffmpeg NOT found. High-quality video (merging video+audio) will not work.');
+                console.warn('[downloader] Install ffmpeg, put ffmpeg/ffprobe in ./bin, or set FFMPEG_PATH.');
+            }
         })().catch((err) => {
             readyPromise = null;
             throw err;
@@ -183,6 +286,7 @@ function baseArgs(url) {
     if (isYouTube) args.push('--js-runtimes', `node:${process.execPath}`);
     if (fs.existsSync(COOKIES_FILE)) args.push('--cookies', COOKIES_FILE);
     if (PROXY) args.push('--proxy', PROXY);
+    args.push(...ffmpegArgs());
 
     args.push(url.href);
     return args;
@@ -193,14 +297,36 @@ function explainError(err, fallbackMsg = 'Link is not working or unavailable.') 
 
     if (err.code === 'TIMEOUT') return 'Request timed out. Try again.';
     if (err.code === 'ENOENT' || err.code === 'EACCES') return 'Downloader is not available on this server.';
-    if (text.includes('not a bot') || text.includes('confirm you')) {
-        return 'This platform blocked the server. Try another link.';
+
+    if (text.includes('ffmpeg') || text.includes('ffprobe')) {
+        return 'This quality needs ffmpeg to combine video and audio, but ffmpeg is not installed on the server. Try a lower quality or audio.';
+    }
+    if (text.includes('javascript runtime') || text.includes('js runtime') || text.includes('ejs') || text.includes('nsig')) {
+        return 'YouTube needs a JavaScript runtime (Node.js) that the server could not use.';
+    }
+    if (text.includes('max-filesize') || text.includes('larger than max')) {
+        return `File exceeds the ${MAX_MB}MB limit. Choose a lower quality.`;
+    }
+    if (text.includes('no such option') || text.includes('unrecognized arguments')) {
+        return 'The server\'s yt-dlp is too old for this bot. Delete bin/yt-dlp* and restart to update it.';
+    }
+    if (text.includes('could not download yt-dlp')) {
+        return 'The server could not download yt-dlp. Upload the yt-dlp binary into ./bin or set YTDLP_PATH.';
+    }
+    if (text.includes('not a bot') || text.includes('confirm you') || text.includes('sign in to confirm')) {
+        return 'This platform blocked the server. Try another link or add cookies.txt.';
     }
     if (text.includes('private')) return 'This media is private.';
     if (text.includes('login required') || text.includes('rate-limit reached') || text.includes('log in') || text.includes('cookies')) {
         return 'Login is required for this link.';
     }
     if (text.includes('unsupported url')) return 'This link is not supported.';
+    if (text.includes('unable to extract') || text.includes('failed to extract')) {
+        return 'Could not read this link. The platform may have changed or blocked the server.';
+    }
+    if (text.includes('getaddrinfo') || text.includes('enotfound') || text.includes('network is unreachable') || text.includes('connection refused') || text.includes('certificate')) {
+        return 'The server could not reach the platform. Check the server network and try again.';
+    }
     if (text.includes('unavailable') || text.includes('removed') || text.includes('not found') || text.includes('404')) {
         return 'This link is unavailable or removed.';
     }
@@ -270,13 +396,18 @@ async function listFormats(url) {
             const height = Number(f.height) || 0;
             const ext = f.ext || 'mp4';
             const label = height ? `${height}p (${ext})` : `${f.format_note || f.format_id} (${ext})`;
-            if (seenLabels.has(label)) continue;
-            seenLabels.add(label);
+            const hasAudio = Boolean(f.acodec && f.acodec !== 'none');
+
+            // Without ffmpeg we cannot merge a video-only stream with audio,
+            // so only offer formats that are already complete.
+            if (!ffmpegAvailable && !hasAudio) continue;
 
             const sizeBytes = Number(f.filesize || f.filesize_approx) || 0;
             if (sizeBytes && sizeBytes > MAX_MB * 1024 * 1024) continue;
 
-            const hasAudio = f.acodec && f.acodec !== 'none';
+            if (seenLabels.has(label)) continue;
+            seenLabels.add(label);
+
             const selector = hasAudio ? String(f.format_id) : `${f.format_id}+ba[ext=m4a]/${f.format_id}+ba/b`;
 
             videoOptions.push({
@@ -292,7 +423,7 @@ async function listFormats(url) {
             rawFormats.some(f => f && f.acodec && f.acodec !== 'none') ||
             Boolean(info.url);
 
-        if (videoOptions.length === 0 && info.url) {
+        if (videoOptions.length === 0 && info.url && (ffmpegAvailable || (info.acodec && info.acodec !== 'none'))) {
             videoOptions.push({
                 label: info.height ? `${info.height}p (${info.ext || 'mp4'})` : `Best (${info.ext || 'mp4'})`,
                 formatSelector: 'b[ext=mp4]/b',
@@ -302,7 +433,9 @@ async function listFormats(url) {
 
         if (videoOptions.length === 0 && !hasAudioStream) {
             throw Object.assign(new Error('no formats'), {
-                userMessage: 'No formats available for this link.'
+                userMessage: ffmpegAvailable === false
+                    ? 'No ready-to-send video format was found. Install ffmpeg on the server to enable higher qualities.'
+                    : 'No formats available for this link.'
             });
         }
 
@@ -312,6 +445,10 @@ async function listFormats(url) {
             hasAudio: hasAudioStream
         };
     } catch (err) {
+        const detail = String(err.stderr || '').trim();
+        if (detail) {
+            console.error('[downloader] yt-dlp could not read the link:\n' + detail.slice(-1500));
+        }
         if (!err.userMessage) {
             err.userMessage = explainError(err, 'Link is not working.');
         }
@@ -337,6 +474,7 @@ function buildDownloadArgs(url, outDir, option) {
         args.push('-f', 'ba[ext=m4a]/ba/b');
     } else {
         args.push('-f', option.formatSelector || 'b[ext=mp4]/b');
+        if (ffmpegAvailable) args.push('--merge-output-format', 'mp4');
     }
 
     const host = url.hostname.toLowerCase();
@@ -344,6 +482,7 @@ function buildDownloadArgs(url, outDir, option) {
     if (isYouTube) args.push('--js-runtimes', `node:${process.execPath}`);
     if (fs.existsSync(COOKIES_FILE)) args.push('--cookies', COOKIES_FILE);
     if (PROXY) args.push('--proxy', PROXY);
+    args.push(...ffmpegArgs());
 
     args.push(url.href);
     return args;
